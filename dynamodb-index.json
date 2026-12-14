@@ -1,0 +1,14 @@
+[
+  {
+    "IndexName": "PatientIdIndex",
+    "KeySchema": [
+      {
+        "AttributeName": "patientId",
+        "KeyType": "HASH"
+      }
+    ],
+    "Projection": {
+      "ProjectionType": "ALL"
+    }
+  }
+]
