@@ -1,5 +1,5 @@
 
-name: Medical Records Service CI
+name: PulseHealth Medical Records CI/CD
 
 on:
   push:
@@ -9,8 +9,17 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  AWS_ACCOUNT_ID: "626672433528"
+  ECR_REPOSITORY: pulsehealth-medical-records
+  EC2_INSTANCE_ID: i-09d9452d26f2644fb
+
 jobs:
-  build:
+  build-test:
     name: Build and Test
     runs-on: ubuntu-latest
 
@@ -29,3 +38,81 @@ jobs:
         run: |
           chmod +x mvnw
           ./mvnw clean verify
+
+      - name: Configure AWS credentials
+        if: github.event_name == 'push'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        if: github.event_name == 'push'
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push Docker image
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            626672433528.dkr.ecr.ap-southeast-2.amazonaws.com/pulsehealth-medical-records:latest
+            626672433528.dkr.ecr.ap-southeast-2.amazonaws.com/pulsehealth-medical-records:${{ github.sha }}
+
+      - name: Deploy to EC2 using SSM
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          IMAGE_URI="626672433528.dkr.ecr.ap-southeast-2.amazonaws.com/pulsehealth-medical-records:${GITHUB_SHA}"
+
+          DEPLOY_SCRIPT=$(cat <<EOF
+          set -e
+          aws ecr get-login-password --region ap-southeast-2 | docker login --username AWS --password-stdin 626672433528.dkr.ecr.ap-southeast-2.amazonaws.com
+          docker pull ${IMAGE_URI}
+          docker stop pulsehealth-medical-records || true
+          docker rm pulsehealth-medical-records || true
+          docker run -d --name pulsehealth-medical-records --restart unless-stopped -p 8081:8080 -e AWS_REGION=ap-southeast-2 -e AWS_SQS_ENABLED=false ${IMAGE_URI}
+          EOF
+          )
+
+          PARAMETERS=$(jq -n --arg cmd "$DEPLOY_SCRIPT" '{commands: [$cmd]}')
+
+          COMMAND_ID=$(aws ssm send-command \
+            --document-name "AWS-RunShellScript" \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --parameters "$PARAMETERS" \
+            --comment "Deploy PulseHealth Medical Records ${GITHUB_SHA}" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          for i in {1..30}; do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || true)
+
+            echo "Deployment status: $STATUS"
+
+            if [ "$STATUS" = "Success" ]; then
+              echo "Deployment completed successfully."
+              exit 0
+            fi
+
+            if [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Cancelled" ] || [ "$STATUS" = "TimedOut" ]; then
+              aws ssm get-command-invocation \
+                --command-id "$COMMAND_ID" \
+                --instance-id "$EC2_INSTANCE_ID" \
+                --output json
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          echo "Deployment timed out waiting for SSM."
+          exit 1
